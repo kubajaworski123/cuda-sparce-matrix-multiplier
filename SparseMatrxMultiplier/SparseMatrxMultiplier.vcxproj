@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -57,6 +57,7 @@
     </Link>
     <CudaCompile>
       <TargetMachinePlatform>64</TargetMachinePlatform>
+      <CodeGeneration>compute_75,sm_75;compute_120,sm_120</CodeGeneration>
       <AdditionalCompilerOptions>/utf-8</AdditionalCompilerOptions>
     </CudaCompile>
   </ItemDefinitionGroup>
@@ -79,6 +80,7 @@
     </Link>
     <CudaCompile>
       <TargetMachinePlatform>64</TargetMachinePlatform>
+      <CodeGeneration>compute_75,sm_75;compute_120,sm_120</CodeGeneration>
       <AdditionalCompilerOptions>/utf-8</AdditionalCompilerOptions>
     </CudaCompile>
   </ItemDefinitionGroup>
@@ -86,11 +88,16 @@
     <ClCompile Include="cpu_multiply.cpp" />
     <ClCompile Include="csr.cpp" />
     <ClCompile Include="csr_device.cpp" />
-    <ClCompile Include="cuda_utils.cpp" />
     <ClCompile Include="generator.cpp" />
     <ClCompile Include="host_memory.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="options.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <CudaCompile Include="cuda_utils.cu" />
+    <CudaCompile Include="gpu_scan.cu" />
+    <CudaCompile Include="gpu_spgemm.cu" />
+    <CudaCompile Include="gpu_spmv.cu" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="cpu_multiply.h" />
@@ -99,6 +106,9 @@
     <ClInclude Include="cuda_utils.h" />
     <ClInclude Include="device_buffer.h" />
     <ClInclude Include="generator.h" />
+    <ClInclude Include="gpu_scan.h" />
+    <ClInclude Include="gpu_spgemm.h" />
+    <ClInclude Include="gpu_spmv.h" />
     <ClInclude Include="host_memory.h" />
     <ClInclude Include="options.h" />
   </ItemGroup>

@@ -1,7 +1,7 @@
 #pragma once
 
 // Macierz CSR w pamięci GPU oraz kopiowanie macierzy i wektorów między hostem a GPU.
-// Układ danych identyczny jak w CsrHost, więc bufory można bezpośrednio przekazać do cuSPARSE.
+// Układ danych identyczny jak w CsrHost.
 
 #include "csr.h"
 #include "device_buffer.h"
@@ -20,14 +20,14 @@ struct CsrDevice {
 
 // Kopiuje macierz z hosta na GPU. Sprawdza spójność rozmiarów tablic i wolną pamięć GPU.
 // Przy błędzie wypisuje komunikat, zwraca false i nie modyfikuje out.
-bool uploadCsr(const CsrHost& host, CsrDevice& out);
+bool CsrHostToGpu(const CsrHost& host, CsrDevice& out);
 
 // Kopiuje macierz z GPU na hosta. Sprawdza wolną pamięć RAM.
 // Przy błędzie wypisuje komunikat, zwraca false i nie modyfikuje out.
-bool downloadCsr(const CsrDevice& dev, CsrHost& out);
+bool CsrGpuToHost(const CsrDevice& dev, CsrHost& out);
 
 // Kopiuje wektor z hosta na GPU. Przy błędzie zwraca false i nie modyfikuje out.
-bool uploadVector(const std::vector<float>& host, DeviceBuffer<float>& out);
+bool VecHostToGpu(const std::vector<float>& host, DeviceBuffer<float>& out);
 
 // Kopiuje wektor z GPU na hosta. Przy błędzie zwraca false i nie modyfikuje out.
-bool downloadVector(const DeviceBuffer<float>& dev, std::vector<float>& out);
+bool VecGpuToHost(const DeviceBuffer<float>& dev, std::vector<float>& out);

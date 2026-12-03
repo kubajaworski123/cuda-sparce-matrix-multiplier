@@ -2,13 +2,12 @@
 
 // Model danych macierzy rzadkiej w formacie CSR (Compressed Sparse Row).
 //
-// Układ pamięci jest zgodny z tym, czego oczekuje cuSPARSE,
-// dzięki czemu przekazanie danych do biblioteki nie wymaga żadnej konwersji.
+// Ten sam układ (trzy ciągłe tablice) jest używany na GPU (CsrDevice),
+// więc kopiowanie host <-> GPU nie wymaga żadnej konwersji.
 #include <cstdint>
 #include <vector>
 
 // Macierz CSR w pamięci hosta. Struktura tablic: trzy ciągłe tablice.
-// Indeksy int32_t odpowiadają CUSPARSE_INDEX_32I, wartości float - CUDA_R_32F.
 struct CsrHost {
     int32_t rows = 0;
     int32_t cols = 0;

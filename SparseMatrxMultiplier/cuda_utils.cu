@@ -41,18 +41,7 @@ bool initDevice()
         return false;
     }
     // cudaFree(nullptr) wymusza utworzenie kontekstu CUDA już teraz.
-    if (!CUDA_CHECK(cudaFree(nullptr))) {
-        return false;
-    }
-
-    size_t freeBytes = 0, totalBytes = 0;
-    if (!CUDA_CHECK(cudaMemGetInfo(&freeBytes, &totalBytes))) {
-        return false;
-    }
-    printf("GPU: %s, compute capability %d.%d, %d SMs, %.0f MB memory (%.0f MB free)\n",
-           prop.name, prop.major, prop.minor, prop.multiProcessorCount,
-           totalBytes / 1048576.0, freeBytes / 1048576.0);
-    return true;
+    return CUDA_CHECK(cudaFree(nullptr));
 }
 
 bool fitsInDeviceMemory(uint64_t bytes, const char* what)

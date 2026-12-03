@@ -5,7 +5,9 @@
 #include <new>
 #include <utility>
 
-bool uploadCsr(const CsrHost& host, CsrDevice& out)
+// Kopiuje macierz z hosta na GPU. Sprawdza spójność rozmiarów tablic i wolną pamięć GPU.
+// Przy błędzie wypisuje komunikat, zwraca false i nie modyfikuje out.
+bool CsrHostToGpu(const CsrHost& host, CsrDevice& out)
 {
     const size_t nnz = static_cast<size_t>(host.nnz());
     if (host.rows < 0 || host.cols < 0 ||
@@ -25,7 +27,7 @@ bool uploadCsr(const CsrHost& host, CsrDevice& out)
     if (!dev.rowPtr.allocate(host.rowPtr.size()) ||
         !dev.colInd.allocate(nnz) ||
         !dev.values.allocate(nnz)) {
-        return false;  // już zaalokowane bufory zwolni destruktor dev
+        return false;
     }
     if (!dev.rowPtr.copyFromHost(host.rowPtr.data()) ||
         !dev.colInd.copyFromHost(host.colInd.data()) ||
@@ -37,7 +39,9 @@ bool uploadCsr(const CsrHost& host, CsrDevice& out)
     return true;
 }
 
-bool downloadCsr(const CsrDevice& dev, CsrHost& out)
+// Kopiuje macierz z GPU na hosta. Sprawdza wolną pamięć RAM.
+// Przy błędzie wypisuje komunikat, zwraca false i nie modyfikuje out.
+bool CsrGpuToHost(const CsrDevice& dev, CsrHost& out)
 {
     if (!fitsInHostMemory(csrBytes(dev.rows, dev.nnz), "downloadCsr")) {
         return false;
@@ -65,7 +69,8 @@ bool downloadCsr(const CsrDevice& dev, CsrHost& out)
     return true;
 }
 
-bool uploadVector(const std::vector<float>& host, DeviceBuffer<float>& out)
+// Kopiuje wektor z hosta na GPU. Przy błędzie zwraca false i nie modyfikuje out.
+bool VecHostToGpu(const std::vector<float>& host, DeviceBuffer<float>& out)
 {
     if (!fitsInDeviceMemory(static_cast<uint64_t>(host.size()) * sizeof(float), "uploadVector")) {
         return false;
@@ -78,7 +83,8 @@ bool uploadVector(const std::vector<float>& host, DeviceBuffer<float>& out)
     return true;
 }
 
-bool downloadVector(const DeviceBuffer<float>& dev, std::vector<float>& out)
+// Kopiuje wektor z GPU na hosta. Przy błędzie zwraca false i nie modyfikuje out.
+bool VecGpuToHost(const DeviceBuffer<float>& dev, std::vector<float>& out)
 {
     std::vector<float> host;
     try {

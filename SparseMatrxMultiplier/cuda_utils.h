@@ -14,8 +14,8 @@ bool checkCuda(cudaError_t err, const char* expr, const char* file, int line);
 #define CUDA_CHECK(call) checkCuda((call), #call, __FILE__, __LINE__)
 
 // Wybiera urządzenie 0, sprawdza, czy ma compute capability co najmniej 7.5, i tworzy
-// kontekst CUDA (żeby koszt inicjalizacji nie wpadał do pomiarów). Wypisuje nazwę karty
-// i jej parametry. Przy braku karty lub błędzie wypisuje komunikat i zwraca false.
+// kontekst CUDA (żeby koszt inicjalizacji nie wpadał do pomiarów).
+// Przy braku karty lub błędzie wypisuje komunikat i zwraca false.
 bool initDevice();
 
 // Sprawdza, czy alokacja bytes bajtów zmieści się w 90% wolnej pamięci GPU

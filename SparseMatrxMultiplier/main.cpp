@@ -3,8 +3,11 @@
 
 #include "cpu_multiply.h"
 #include "csr.h"
+#include "csr_device.h"
 #include "cuda_utils.h"
 #include "generator.h"
+#include "gpu_spgemm.h"
+#include "gpu_spmv.h"
 #include "options.h"
 
 #include <algorithm>
@@ -41,14 +44,26 @@ TimingStats summarize(std::vector<double> times)
     return s;
 }
 
-enum class CaseStatus { Ok, Invalid, Skipped };
+// Tolerancja porównania wyników GPU z CPU: |a - b| <= tol * max(1, |a|, |b|).
+// Sumy float liczone w innej kolejności różnią się błędami zaokrągleń, więc nie porównujemy dokładnie.
+const float kCompareTol = 1e-3f;
+
+enum class CaseStatus {
+    Ok,         // wynik CPU poprawny, wynik GPU (jeśli jest) zgodny z CPU
+    Invalid,    // wynik CPU niepoprawny
+    Mismatch,   // wynik GPU różni się od CPU
+    GpuFailed,  // obliczenie na GPU się nie udało (np. brak pamięci)
+    Skipped     // nie udało się przygotować danych albo policzyć wyniku na CPU
+};
 
 const char* statusName(CaseStatus s)
 {
     switch (s) {
-    case CaseStatus::Ok:      return "OK";
-    case CaseStatus::Invalid: return "INVALID";
-    case CaseStatus::Skipped: return "SKIPPED";
+    case CaseStatus::Ok:        return "OK";
+    case CaseStatus::Invalid:   return "INVALID";
+    case CaseStatus::Mismatch:  return "MISMATCH";
+    case CaseStatus::GpuFailed: return "GPU FAIL";
+    case CaseStatus::Skipped:   return "SKIPPED";
     }
     return "?";
 }
@@ -67,7 +82,40 @@ struct CaseResult {
     int64_t     nnzOut = 0;          // spmv: długość wektora y
     double      genMs = 0.0;
     TimingStats cpu;
+    bool        haveGpu = false;     // czy pomiar na GPU się udał
+    TimingStats gpu;
+    int32_t     gpuGroup = 0;        // spmv: użyty rozmiar grupy wątków na wiersz
+    int64_t     products = 0;        // spgemm: liczba iloczynów a_ik * b_kj (mnożeń)
+    SpgemmStats spgemm;              // spgemm: liczba wierszy C obsłużonych przez każdą ścieżkę GPU
 };
+
+// Liczba iloczynów a_ik * b_kj w C = A * B: suma długości wierszy B wskazanych przez kolumny A.
+// Każdy iloczyn to mnożenie i dodawanie, więc SpGEMM wykonuje 2 * products operacji.
+int64_t countProducts(const CsrHost& A, const CsrHost& B)
+{
+    int64_t products = 0;
+    for (int32_t k : A.colInd) {
+        products += B.rowPtr[k + 1] - B.rowPtr[k];
+    }
+    return products;
+}
+
+// Minimalna liczba bajtów, które SpMV musi przeczytać i zapisać w pamięci globalnej:
+// rowPtr, colInd, values, każdy element x co najmniej raz, zapis y.
+// Dzielona przez czas daje efektywną przepustowość (dolne oszacowanie ruchu w pamięci).
+double spmvMinBytes(const CaseResult& r)
+{
+    return (static_cast<double>(r.aRows) + 1.0) * sizeof(int32_t)
+         + static_cast<double>(r.nnzA) * (sizeof(int32_t) + sizeof(float))
+         + static_cast<double>(r.aCols) * sizeof(float)
+         + static_cast<double>(r.aRows) * sizeof(float);
+}
+
+// Bajty (albo operacje) na ms -> G/s.
+double perSecondG(double amount, double ms)
+{
+    return ms > 0.0 ? amount / (ms * 1e6) : 0.0;
+}
 
 std::string describe(const MatrixSpec& spec)
 {
@@ -140,7 +188,90 @@ bool allFinite(const std::vector<float>& v)
     return true;
 }
 
-// y = A * x: przygotowanie danych, rozgrzewka, repeat pomiarów, sprawdzenie wyniku.
+// Porównuje wektory z tolerancją |a - b| <= tol * max(1, |a|, |b|) (jak compareCsr).
+// Przy pierwszej różnicy wypisuje ją na stderr i zwraca false.
+bool compareVectors(const std::vector<float>& a, const std::vector<float>& b, float tol)
+{
+    if (a.size() != b.size()) {
+        fprintf(stderr, "compareVectors: lengths differ (%zu vs %zu)\n", a.size(), b.size());
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        const float diff = std::fabs(a[i] - b[i]);
+        const float scale = std::max(1.0f, std::max(std::fabs(a[i]), std::fabs(b[i])));
+        if (!(diff <= tol * scale)) {
+            fprintf(stderr, "compareVectors: element %zu differs (%g vs %g, |diff| = %g)\n", i, a[i], b[i], diff);
+            return false;
+        }
+    }
+    return true;
+}
+
+// y = A * x na GPU. Poza pomiarem: kopiowanie A i x na GPU, alokacja y, rozgrzewka
+// i kopiowanie wyniku z powrotem. Mierzone: samo mnożenie (kernel + synchronizacja), repeat razy.
+// Rozmiar grupy wątków na wiersz wybierany automatycznie (chooseSpmvGroup).
+bool timeGpuSpmv(const CsrHost& A, const std::vector<float>& x, int32_t repeat,
+                 TimingStats& stats, std::vector<float>& y, int32_t& usedGroup)
+{
+    CsrDevice dA;
+    DeviceBuffer<float> dx, dy;
+    if (!CsrHostToGpu(A, dA) || !VecHostToGpu(x, dx)) {
+        return false;
+    }
+    if (!fitsInDeviceMemory(static_cast<uint64_t>(A.rows) * sizeof(float), "GPU SpMV") ||
+        !dy.allocate(static_cast<size_t>(A.rows))) {
+        return false;
+    }
+
+    // Rozgrzewka (bez pomiaru): pierwsze uruchomienie ładuje kernel na kartę.
+    const int32_t autoGroup = 0;
+    if (!gpuSpmv(dA, dx, dy, autoGroup, &usedGroup)) {
+        return false;
+    }
+    std::vector<double> times;
+    for (int32_t rep = 0; rep < repeat; ++rep) {
+        const Clock::time_point t0 = Clock::now();
+        const bool ok = gpuSpmv(dA, dx, dy, autoGroup);
+        const double ms = msSince(t0);
+        if (!ok) {
+            return false;
+        }
+        times.push_back(ms);
+    }
+    stats = summarize(times);
+    return VecGpuToHost(dy, y);
+}
+
+// C = A * B na GPU. Poza pomiarem: kopiowanie A i B na GPU, rozgrzewka i kopiowanie C z powrotem.
+// Mierzone: całe mnożenie (wszystkie fazy razem z alokacją buforów roboczych i macierzy C), repeat razy.
+bool timeGpuSpgemm(const CsrHost& A, const CsrHost& B, int32_t repeat,
+                   TimingStats& stats, CsrHost& C, SpgemmStats& pathStats)
+{
+    CsrDevice dA, dB, dC;
+    if (!CsrHostToGpu(A, dA) || !CsrHostToGpu(B, dB)) {
+        return false;
+    }
+
+    // Rozgrzewka (bez pomiaru): pierwsze uruchomienie ładuje kernele na kartę.
+    if (!gpuSpgemm(dA, dB, dC, &pathStats)) {
+        return false;
+    }
+    std::vector<double> times;
+    for (int32_t rep = 0; rep < repeat; ++rep) {
+        dC = CsrDevice();  // zwolnienie poprzedniego wyniku poza pomiarem
+        const Clock::time_point t0 = Clock::now();
+        const bool ok = gpuSpgemm(dA, dB, dC);
+        const double ms = msSince(t0);
+        if (!ok) {
+            return false;
+        }
+        times.push_back(ms);
+    }
+    stats = summarize(times);
+    return CsrGpuToHost(dC, C);
+}
+
+// y = A * x: przygotowanie danych, rozgrzewka, repeat pomiarów (CPU i GPU), sprawdzenie wyniku.
 void runSpmvCase(const MatrixSpec& aSpec, const VectorSpec& xSpec, int32_t repeat, bool print, CaseResult& r)
 {
     r = CaseResult();
@@ -190,11 +321,22 @@ void runSpmvCase(const MatrixSpec& aSpec, const VectorSpec& xSpec, int32_t repea
     r.outRows = static_cast<int32_t>(y.size());
     r.outCols = 1;
     r.nnzOut = static_cast<int64_t>(y.size());
-    r.status = (y.size() == static_cast<size_t>(A.rows) && allFinite(y)) ? CaseStatus::Ok : CaseStatus::Invalid;
-
     if (print) {
         printVector("y", y);
     }
+    if (y.size() != static_cast<size_t>(A.rows) || !allFinite(y)) {
+        r.status = CaseStatus::Invalid;
+        return;
+    }
+
+    // GPU i porównanie z wynikiem CPU.
+    std::vector<float> yGpu;
+    if (!timeGpuSpmv(A, x, repeat, r.gpu, yGpu, r.gpuGroup)) {
+        r.status = CaseStatus::GpuFailed;
+        return;
+    }
+    r.haveGpu = true;
+    r.status = compareVectors(y, yGpu, kCompareTol) ? CaseStatus::Ok : CaseStatus::Mismatch;
 }
 
 // C = A * B: przygotowanie danych, rozgrzewka, repeat pomiarów, sprawdzenie wyniku.
@@ -230,6 +372,9 @@ void runSpgemmCase(const MatrixSpec& aSpec, const MatrixSpec& bSpecIn, int32_t b
     r.bRows = B.rows;
     r.bCols = B.cols;
     r.nnzB = B.nnz();
+    if (A.cols == B.rows) {
+        r.products = countProducts(A, B);
+    }
 
     if (print) {
         printf("A =\n");
@@ -258,12 +403,24 @@ void runSpgemmCase(const MatrixSpec& aSpec, const MatrixSpec& bSpecIn, int32_t b
     r.outRows = C.rows;
     r.outCols = C.cols;
     r.nnzOut = C.nnz();
-    r.status = validateCsr(C) ? CaseStatus::Ok : CaseStatus::Invalid;
 
     if (print) {
         printf("C =\n");
         printCsrDense(C);
     }
+    if (!validateCsr(C)) {
+        r.status = CaseStatus::Invalid;
+        return;
+    }
+
+    // GPU i porównanie z wynikiem CPU.
+    CsrHost cGpu;
+    if (!timeGpuSpgemm(A, B, repeat, r.gpu, cGpu, r.spgemm)) {
+        r.status = CaseStatus::GpuFailed;
+        return;
+    }
+    r.haveGpu = true;
+    r.status = compareCsr(C, cGpu, kCompareTol) ? CaseStatus::Ok : CaseStatus::Mismatch;
 }
 
 double fillPercent(int64_t nnz, int32_t rows, int32_t cols)
@@ -305,6 +462,33 @@ void printSingleResult(Command cmd, const CaseResult& r, int32_t repeat)
     printf("  generation: %.2f ms\n", r.genMs);
     printf("  CPU:        %.3f ms (median of %d runs, min %.3f, max %.3f)\n",
            r.cpu.medianMs, repeat, r.cpu.minMs, r.cpu.maxMs);
+    if (r.haveGpu) {
+        printf("  GPU:        %.3f ms (median of %d runs, min %.3f, max %.3f), speedup x%.2f",
+               r.gpu.medianMs, repeat, r.gpu.minMs, r.gpu.maxMs,
+               r.gpu.medianMs > 0.0 ? r.cpu.medianMs / r.gpu.medianMs : 0.0);
+        if (spmv) {
+            printf(", %d thread(s) per row", r.gpuGroup);
+        }
+        printf("\n");
+        if (spmv) {
+            // Efektywna przepustowość (dolne oszacowanie ruchu w pamięci) i wydajność: 2 * nnz operacji.
+            const double bytes = spmvMinBytes(r);
+            const double flops = 2.0 * static_cast<double>(r.nnzA);
+            printf("  SpMV:       CPU %.1f GB/s, %.2f GFLOP/s | GPU %.1f GB/s, %.2f GFLOP/s\n",
+                   perSecondG(bytes, r.cpu.medianMs), perSecondG(flops, r.cpu.medianMs),
+                   perSecondG(bytes, r.gpu.medianMs), perSecondG(flops, r.gpu.medianMs));
+        } else {
+            // Wydajność: 2 operacje (mnożenie + dodawanie) na iloczyn.
+            const double flops = 2.0 * static_cast<double>(r.products);
+            printf("  SpGEMM:     %lld products | CPU %.2f GFLOP/s | GPU %.2f GFLOP/s\n",
+                   static_cast<long long>(r.products),
+                   perSecondG(flops, r.cpu.medianMs), perSecondG(flops, r.gpu.medianMs));
+            printf("  GPU rows:   warp %d, block %d, dense %d, empty %d\n",
+                   r.spgemm.warpRows, r.spgemm.blockRows, r.spgemm.denseRows, r.spgemm.emptyRows);
+        }
+    } else if (r.status == CaseStatus::GpuFailed) {
+        printf("  GPU:        failed (see error above)\n");
+    }
     printf("  status:     %s\n", statusName(r.status));
 }
 
@@ -356,14 +540,12 @@ const BenchCase kBenchCases[] = {
 
 int runBench(const Options& opt)
 {
-    printf("Benchmark: %zu cases, median of %d runs (+1 warm-up), seed %llu\n\n",
-           sizeof(kBenchCases) / sizeof(kBenchCases[0]), opt.repeat,
-           static_cast<unsigned long long>(opt.seed));
-    printf("%-7s %-7s %7s %8s %5s %11s %11s %10s %11s  %s\n",
-           "op", "type", "size", "density", "band", "nnz(A)", "nnz(C)", "gen[ms]", "CPU[ms]", "status");
+    printf("%-7s %-7s %7s %8s %5s %11s %11s %10s %11s %11s %8s %3s  %s\n",
+           "op", "type", "size", "density", "band", "nnz(A)", "nnz(C)", "gen[ms]", "CPU[ms]", "GPU[ms]",
+           "speedup", "G", "status");
     fflush(stdout);
 
-    int invalid = 0;
+    int failed = 0;
     for (const BenchCase& bc : kBenchCases) {
         MatrixSpec a;
         a.gen.type = bc.type;
@@ -395,27 +577,41 @@ int runBench(const Options& opt)
         const char* typeName = (bc.type == MatrixType::Banded) ? "banded" : "random";
 
         if (r.status == CaseStatus::Skipped) {
-            printf("%-7s %-7s %7d %8g %5s %11s %11s %10s %11s  %s\n",
-                   opName, typeName, bc.size, bc.density, band, "-", "-", "-", "-", statusName(r.status));
+            printf("%-7s %-7s %7d %8g %5s %11s %11s %10s %11s %11s %8s %3s  %s\n",
+                   opName, typeName, bc.size, bc.density, band, "-", "-", "-", "-", "-", "-", "-",
+                   statusName(r.status));
         } else {
-            char nnzOut[24];
+            char nnzOut[24], gpuMs[24], speedup[24], group[8];
             if (bc.op == Command::Spmv) {
                 snprintf(nnzOut, sizeof(nnzOut), "-");
             } else {
                 snprintf(nnzOut, sizeof(nnzOut), "%lld", static_cast<long long>(r.nnzOut));
             }
-            printf("%-7s %-7s %7d %8g %5s %11lld %11s %10.2f %11.3f  %s\n",
+            if (r.haveGpu) {
+                snprintf(gpuMs, sizeof(gpuMs), "%.3f", r.gpu.medianMs);
+                snprintf(speedup, sizeof(speedup), "%.2f",
+                         r.gpu.medianMs > 0.0 ? r.cpu.medianMs / r.gpu.medianMs : 0.0);
+            } else {
+                snprintf(gpuMs, sizeof(gpuMs), "-");
+                snprintf(speedup, sizeof(speedup), "-");
+            }
+            if (r.haveGpu && bc.op == Command::Spmv) {
+                snprintf(group, sizeof(group), "%d", r.gpuGroup);
+            } else {
+                snprintf(group, sizeof(group), "-");
+            }
+            printf("%-7s %-7s %7d %8g %5s %11lld %11s %10.2f %11.3f %11s %8s %3s  %s\n",
                    opName, typeName, bc.size, bc.density, band, static_cast<long long>(r.nnzA),
-                   nnzOut, r.genMs, r.cpu.medianMs, statusName(r.status));
+                   nnzOut, r.genMs, r.cpu.medianMs, gpuMs, speedup, group, statusName(r.status));
         }
         fflush(stdout);
 
-        if (r.status == CaseStatus::Invalid) {
-            ++invalid;
+        if (r.status != CaseStatus::Ok) {
+            ++failed;
         }
     }
 
-    return invalid == 0 ? 0 : 1;
+    return failed == 0 ? 0 : 1;
 }
 
 } // namespace
